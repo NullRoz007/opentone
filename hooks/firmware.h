@@ -65,6 +65,8 @@ void     fw_lcd_fill(uint32_t colour);
 void     fw_lcd_set_pixel(uint32_t x, uint32_t y, uint32_t colour);
 void     fw_lcd_line(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_t colour);
 void     fw_lcd_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t colour);
+int32_t  fw_lcd_text_width(const char *s, uint32_t n, uint8_t font);
+void     fw_lcd_text(int32_t x, int32_t y, const char *s, uint32_t n, uint16_t colour, uint8_t font);
 
 void    *fw_malloc(size_t size);
 void     fw_free(void *p);
@@ -230,9 +232,85 @@ enum {
     OT_YELLOW = 0xffe0, OT_CYAN = 0x07ff, OT_MAGENTA = 0xf81f, OT_GREY = 0x8410,
 };
 
-/* [tested] The frame buffer, from the LTDC layer 1 address register (0x240000e0 on 2.1.4). Pixel (x, y)
- * is ot_lcd_framebuffer()[y * OT_LCD_WIDTH + x]. */
-static inline volatile uint16_t *ot_lcd_framebuffer(void) { return (volatile uint16_t *)*(volatile uint32_t *)0x500010acu; }
+#define OT_LCD_BYTES (OT_LCD_WIDTH * OT_LCD_HEIGHT * 2)     /* 256-byte pitch, no padding */
+
+#define OT__LTDC_SRCR    (*(volatile uint32_t *)0x50001024u)  /* shadow reload: bit 0 IMR, bit 1 VBR */
+#define OT__LTDC_L1CFBAR (*(volatile uint32_t *)0x500010acu)  /* layer 1 frame buffer address */
+#define OT__LTDC_SRCR_VBR 2u
+
+/* While a hook owns the screen (ot_lcd_take), the firmware's frame buffer, else 0. This state is per hook
+ * file: take, draw and present from the same file. */
+static uint32_t ot__lcd_draw;
+static uint32_t *ot__lcd_shown;    /* the hook's buffer; kept once allocated */
+
+/* [tested] The frame buffer that drawing goes to: the firmware's (0x240000e0 on 2.1.4, read from the
+ * LTDC layer 1 address register), also while a hook owns the screen. Pixel (x, y) is
+ * ot_lcd_framebuffer()[y * OT_LCD_WIDTH + x]. */
+static inline volatile uint16_t *ot_lcd_framebuffer(void)
+{
+    return (volatile uint16_t *)(ot__lcd_draw ? ot__lcd_draw : OT__LTDC_L1CFBAR);
+}
+
+/* ---- Owning the screen ---------------------------------------------------------------------------- */
+/* The firmware draws straight into the buffer the LTDC shows, so its repaints (a knob turn, a button, a
+ * host connecting) are on screen at once. A hook that redraws afterwards still lets the stock UI show
+ * until it finishes. ot_lcd_take() hides the firmware's drawing instead of blocking it: the LTDC is
+ * pointed at a buffer of the hook's own, and the firmware keeps repainting its buffer unseen. The hook
+ * draws as before (ot_lcd_* and the firmware's drawing calls all go to the firmware's buffer), then
+ * calls ot_lcd_present() to copy the finished screen to the one shown. ot_ui_keepalive() presents for you.
+ *
+ * Why not block the firmware: about 45 page-draw functions call fill (0x810ef6c), reached through
+ * page objects and control-event callbacks (0x80f5650 -> 0x812acc4; per-page update 0x812a2d8), and
+ * the same code applies knob changes to the tone. The layer address is set once by display start
+ * (0x810ef40 -> HAL_LTDC_SetAddress 0x802b774), at boot and on entering factory test mode, so the
+ * firmware does not change it back. No data-cache enable was found in the image, so the copy needs no
+ * cache maintenance.
+ * Tested on hardware through the debug hook: a 40 KB malloc came from AXI SRAM (0x24046680), and writing
+ * L1CFBAR then SRCR.VBR took effect (VBR read back as cleared). Tested from a tick hook (hooks/opentone.c):
+ * turning the dial no longer shows the stock UI. */
+
+/* [inferred] True while the hook's buffer is shown. */
+static inline bool ot_lcd_owned(void) { return ot__lcd_draw != 0; }
+
+/* [inferred] Copies the firmware's frame buffer (with the hook's drawing) to the screen. Does nothing
+ * unless the hook owns the screen. 40 KB of word copies. */
+static inline void ot_lcd_present(void)
+{
+    if (!ot__lcd_draw) return;
+    const volatile uint32_t *src = (const volatile uint32_t *)ot__lcd_draw;
+    volatile uint32_t *dst = ot__lcd_shown;
+    for (size_t i = 0; i < OT_LCD_BYTES / 4; i++) dst[i] = src[i];
+}
+
+/* [inferred] Shows a hook-owned copy of the screen from the next frame on, so firmware repaints stay
+ * hidden until ot_lcd_present(). The buffer (40 KB) comes from the firmware heap on the first call and
+ * is kept. Returns false (and changes nothing) without the memory, or if the heap is in DTCM, which
+ * the LTDC cannot read. Calling it again while owned does nothing. */
+static inline bool ot_lcd_take(void)
+{
+    if (ot__lcd_draw) return true;
+    if (!ot__lcd_shown) {
+        uint32_t *buf = fw_malloc(OT_LCD_BYTES);
+        if (!buf) return false;
+        if ((uintptr_t)buf < 0x24000000u) { fw_free(buf); return false; }   /* TCM: not visible to the LTDC */
+        ot__lcd_shown = buf;
+    }
+    ot__lcd_draw = OT__LTDC_L1CFBAR;
+    ot_lcd_present();                                   /* start from what is on screen now */
+    OT__LTDC_L1CFBAR = (uint32_t)ot__lcd_shown;
+    OT__LTDC_SRCR = OT__LTDC_SRCR_VBR;                  /* switch at the next vertical blank: no tearing */
+    return true;
+}
+
+/* [inferred] Shows the firmware's buffer again from the next frame on. Whatever was last drawn there,
+ * by the firmware or the hook, appears at once. The hook's buffer is kept for the next ot_lcd_take(). */
+static inline void ot_lcd_release(void)
+{
+    if (!ot__lcd_draw) return;
+    OT__LTDC_L1CFBAR = ot__lcd_draw;
+    OT__LTDC_SRCR = OT__LTDC_SRCR_VBR;
+    ot__lcd_draw = 0;
+}
 
 /* [tested] Fills the whole screen with one colour (red and blue fills tested). */
 static inline void ot_lcd_clear(uint16_t colour) { fw_lcd_fill(colour); }
@@ -310,6 +388,143 @@ static inline bool ot_lcd_bmp(const uint8_t *bmp, size_t len, int32_t x, int32_t
         }
     }
     return true;
+}
+
+/* ---- Text ----------------------------------------------------------------------------------------- */
+/* The firmware has two 1-bpp bitmap fonts, picked by `font`: 0 or 1 is the small font (10 px caps) and
+ * 2 or more the large one (31 px caps). OT_FONT_*_HEIGHT is the line box that holds every printable
+ * glyph, ascenders and descenders included.
+ * The fonts contain printable ASCII (0x20-0x7e). Bytes outside that range would index past the font
+ * tables, so the wrappers below draw them as '?'. */
+#define OT_FONT_SMALL 0
+#define OT_FONT_LARGE 2
+#define OT_FONT_SMALL_HEIGHT 14
+#define OT_FONT_LARGE_HEIGHT 44
+
+/* [code] True for bytes the fonts have a glyph for. */
+static inline bool ot_lcd_text_char(char c) { return c >= 0x20 && c <= 0x7e; }
+
+/* [code] Width of n bytes of text in pixels: the sum of the glyph advances, so the space the text takes
+ * up, not its ink. The fonts have no kerning. Bytes the fonts lack count as '?'. */
+static inline int32_t ot_lcd_text_width(const char *s, size_t n, uint32_t font)
+{
+    if (!s) return 0;
+    int32_t width = 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = ot_lcd_text_char(s[i]) ? s[i] : '?';
+        width += fw_lcd_text_width(&c, 1, (uint8_t)font);
+    }
+    return width;
+}
+
+/* [code] Draws n bytes of text with the top-left of its line box at (x, y), clipped to the screen one
+ * glyph at a time: a glyph that would cross an edge is skipped, and nothing is drawn if the line box
+ * does not fit vertically. The firmware's text call does not clip (an off-screen glyph writes into the
+ * next line, or before the frame buffer), so the string goes through it one glyph at a time. That gives
+ * the same result as one call because the fonts have no kerning.
+ * The glyph metrics come from the font tables in the image: ink can reach 1 px left of the pen in the
+ * small font (2 px in the large one) and 1 px right of the advance (8 px in the large one), which the
+ * edge checks allow for. */
+static inline void ot_lcd_text(int32_t x, int32_t y, const char *s, size_t n, uint16_t colour, uint32_t font)
+{
+    bool large = font > 1;
+    int32_t height = large ? OT_FONT_LARGE_HEIGHT : OT_FONT_SMALL_HEIGHT;
+    int32_t left = large ? 2 : 1, right = large ? 8 : 1;
+    if (!s || x >= OT_LCD_WIDTH || y < 0 || y > OT_LCD_HEIGHT - height) return;
+    int32_t baseline = y + (large ? 33 : 10);       /* tallest ascent in each font */
+    int32_t pen = x;
+    for (size_t i = 0; i < n; i++) {
+        char c = ot_lcd_text_char(s[i]) ? s[i] : '?';
+        int32_t advance = fw_lcd_text_width(&c, 1, (uint8_t)font);
+        if (pen - left >= 0 && pen + advance + right <= OT_LCD_WIDTH)
+            fw_lcd_text(pen, baseline, &c, 1, colour, (uint8_t)font);
+        pen += advance;
+        if (pen >= OT_LCD_WIDTH) break;
+    }
+}
+
+/* ---- A small UI kit ------------------------------------------------------------------------------- */
+/* Bare-bones widgets built from the drawing calls above. Draw them from a tick hook through
+ * ot_ui_keepalive() (below), because the firmware repaints the screen on every front-panel event. */
+
+enum { OT_UI_LEFT = 0, OT_UI_CENTRE = 1, OT_UI_RIGHT = 2 };
+enum { OT_UI_TOP = 0, OT_UI_MIDDLE = 1, OT_UI_BOTTOM = 2 };
+
+/* [code] A filled box with a one-pixel border. Pass the same colour for both for a plain fill. */
+static inline void ot_ui_panel(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t fill, uint16_t border)
+{
+    ot_lcd_rect(x, y, w, h, border);
+    if (w > 2 && h > 2) ot_lcd_rect(x + 1, y + 1, w - 2, h - 2, fill);
+}
+
+/* [code] One line of text in the box (x, y, w, h), aligned with OT_UI_*. The text is clipped to the
+ * screen but not to the box, so keep a label narrower than its box. */
+static inline void ot_ui_label(int32_t x, int32_t y, int32_t w, int32_t h, const char *s, size_t n,
+                               uint32_t font, uint16_t colour, int align, int valign)
+{
+    int32_t tw = ot_lcd_text_width(s, n, font);
+    int32_t th = font > 1 ? OT_FONT_LARGE_HEIGHT : OT_FONT_SMALL_HEIGHT;
+    int32_t tx = align == OT_UI_CENTRE ? x + (w - tw) / 2 : align == OT_UI_RIGHT ? x + w - tw : x;
+    int32_t ty = valign == OT_UI_MIDDLE ? y + (h - th) / 2 : valign == OT_UI_BOTTOM ? y + h - th : y;
+    ot_lcd_text(tx, ty, s, n, colour, font);
+}
+
+/* [code] A button: a bordered box with a centred small label. `active` swaps the colours. */
+static inline void ot_ui_button(int32_t x, int32_t y, int32_t w, int32_t h, const char *s, size_t n, bool active)
+{
+    ot_ui_panel(x, y, w, h, active ? OT_WHITE : OT_BLACK, active ? OT_WHITE : OT_GREY);
+    ot_ui_label(x + 1, y + 1, w - 2, h - 2, s, n, OT_FONT_SMALL,
+                active ? OT_BLACK : OT_WHITE, OT_UI_CENTRE, OT_UI_MIDDLE);
+}
+
+/* [code] A horizontal meter: a track with a filled part for value/max (clamped to max). */
+static inline void ot_ui_meter(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t value, uint32_t max,
+                               uint16_t fill, uint16_t track)
+{
+    ot_lcd_rect(x, y, w, h, track);
+    if (max && w > 2 && h > 2) {
+        if (value > max) value = max;
+        ot_lcd_rect(x + 1, y + 1, (int32_t)((uint32_t)(w - 2) * value / max), h - 2, fill);
+    }
+}
+
+/* ---- Keeping a hook's drawing on screen ------------------------------------------------------------ */
+/* The firmware owns the frame buffer and repaints all of it on every front-panel event (a knob turn, a
+ * button, a host connecting), which erases anything a hook drew. ot_ui_keepalive() watches the
+ * centre pixel: when a repaint replaces it, it calls the hook's draw function again and marks the
+ * pixel. Call it from a tick hook, which runs after the firmware's own per-millisecond update:
+ *
+ *     static void draw(ot_manager *mgr) { ot_ui_panel(...); ot_ui_button(...); }
+ *     OT_TICK(mgr) { ot_lcd_take(); ot_ui_keepalive(mgr, draw); }
+ *
+ * With ot_lcd_take() the repaint is never seen: keepalive draws over it in the hidden buffer and then
+ * presents. Without it, the stock UI shows until draw() returns.
+ * Between repaints it costs one frame-buffer read per tick. The sentinel pixel belongs to the helper:
+ * do not rely on what is drawn there. Its colour is an odd near-black, so a repaint is missed only if
+ * it draws exactly that colour there (pure black, the usual background, is detected). */
+#define OT_UI_SENTINEL_COLOUR 0x0821
+#define OT_UI_SENTINEL_X (OT_LCD_WIDTH / 2)
+#define OT_UI_SENTINEL_Y (OT_LCD_HEIGHT / 2)
+
+static inline volatile uint16_t *ot__ui_sentinel(void)
+{
+    return ot_lcd_framebuffer() + OT_UI_SENTINEL_Y * OT_LCD_WIDTH + OT_UI_SENTINEL_X;
+}
+
+/* True when the firmware has repainted the screen since the last ot_ui_mark(). */
+static inline bool ot_ui_repainted(void) { return *ot__ui_sentinel() != OT_UI_SENTINEL_COLOUR; }
+
+/* Marks the screen as drawn by the hook, after ot_ui_repainted() and the hook's drawing. */
+static inline void ot_ui_mark(void) { *ot__ui_sentinel() = OT_UI_SENTINEL_COLOUR; }
+
+/* Calls draw() when the firmware has repainted the screen, marks it, and presents it if the hook owns
+ * the screen (ot_lcd_take). */
+static inline void ot_ui_keepalive(ot_manager *mgr, void (*draw)(ot_manager *))
+{
+    if (!ot_ui_repainted()) return;
+    draw(mgr);
+    ot_ui_mark();
+    ot_lcd_present();
 }
 
 /* ---- Memory ---------------------------------------------------------------------------------------- */

@@ -20,6 +20,10 @@ static class AudioActions
         table.AddRow("Playback", "0");
         table.AddRow("Buffered", "0");
         table.AddRow("Peak", "0");
+        table.AddRow("Buffer latency", "");
+        table.AddRow("Underruns / dropped / steps", "0 / 0 / 0");
+        table.AddRow("Clock drift", "");
+        table.AddRow("Devices", Markup.Escape(c.DeviceSummary()));
 
         using var stop = new CancellationTokenSource();
 
@@ -60,6 +64,9 @@ static class AudioActions
                     table.Rows.Update(1, 1, new Text(PlaybackCallbackCount.ToString()));
                     table.Rows.Update(2, 1, new Text(BufferedSamples.ToString()));
                     table.Rows.Update(3, 1, new Text(PeakAmplitude.ToString()));
+                    table.Rows.Update(4, 1, new Text($"{c.BufferLatencyMs:0.0} ms"));
+                    table.Rows.Update(5, 1, new Text($"{c.Underruns} / {c.DroppedFrames} / {c.Steps}"));
+                    table.Rows.Update(6, 1, new Text($"{c.DriftPpm:+0;-0;0} ppm"));
 
                     ctx.Refresh();
                     return 0;

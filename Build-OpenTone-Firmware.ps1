@@ -33,7 +33,7 @@ param(
     [string] $Presets  = "./presets/lt25",
     [string] $Splash   = "./assets/splash-red.bmp",
     # Hooks as FIELD=FILE (see hooks/opentone.h; "opentone patch <image> --info" lists the free fields).
-    [string[]] $Hook   = @("12=./hooks/debug.c"),
+    [string[]] $Hook   = @("12=./hooks/debug.c","tick=./hooks/opentone.c"),
     # Build without any hooks.
     [switch] $NoHooks,
     # Validate everything without writing the output image.
@@ -94,12 +94,13 @@ if ($hooks.Count -gt 0 -and -not (Get-Command arm-none-eabi-gcc -ErrorAction Sil
     throw "Hooks need arm-none-eabi-gcc on PATH (e.g. 'scoop bucket add extras; scoop install gcc-arm-none-eabi'), or build with -NoHooks."
 }
 
+
 # ---- One patch run: all presets, the splash logo and the hooks -----------------------------------------
 
 $command = @("patch", (Resolve-Path -LiteralPath $Firmware).Path)
 if (-not $DryRun) { $command += $Output }
 foreach ($slot in $imports.Keys) { $command += @("--import", "$slot=$($imports[$slot])") }
-$command += @("--image", "splash=$((Resolve-Path -LiteralPath $Splash).Path)")
+#$command += @("--image", "splash=$((Resolve-Path -LiteralPath $Splash).Path)")
 foreach ($spec in $hooks) { $command += @("--hook", $spec) }
 if ($DryRun) { $command += "--dry-run" }
 

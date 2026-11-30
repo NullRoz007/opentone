@@ -29,8 +29,7 @@ opentone get context -d mustang-lt25                    # addresses of the objec
 | `hooks/opentone.h` | Hook API: the hook macros, the message layout, `ot_reply_new` and `ot_send`, `OT_INCBIN`, and the rules hooks must follow |
 | `hooks/firmware.h` | Firmware functions: time, GPIO, front-panel buttons, presets, sending presets to the host, the data flash and assets, memory, and drawing on the screen |
 | `hooks/debug.c` | The debug hook on field 12: PEEK, POKE, CALL, CONTEXT, and the asset transfer operations. Used by `get`/`set mem`, `call`, `get context` and `get`/`set asset` |
-| `hooks/boot-image.c` | Tick hook that shows `assets/hello-red.rle` (embedded in the firmware) full screen once startup has finished |
-| `hooks/boot-asset.c` | The same, but the image is loaded from the data flash, so it can change without reflashing |
+| `hooks/opentone.c` | Tick hook that owns the screen (`ot_lcd_take`) and shows an image from the data flash (slot 120) with the current preset number, redrawn whenever the firmware repaints |
 | `hooks/tools/bmp2rle.py` | Converts a 24-bit BMP to the run-length encoded `.rle` format that `ot_lcd_rle` draws, about 10x smaller for flat artwork |
 | `hooks/runtime/` | The entry stubs, shared helpers, linker script and firmware symbol table (`lt25-2.1.4.sym`) |
 
@@ -46,11 +45,20 @@ opentone get context -d mustang-lt25                    # addresses of the objec
 | Host | `ot_send_preset(mgr, slot)`, `ot_send_current_preset(mgr)` |
 | Data flash | `ot_flash_read(mgr, slot, buf, n)`, `ot_flash_write(...)`, `ot_asset_load(mgr, slot, &len)` |
 | Memory | `ot_malloc(size)`, `ot_free(p)` |
-| Screen | `ot_lcd_clear(OT_BLACK)`, `ot_lcd_pixel`, `ot_lcd_rect(x, y, w, h, OT_RED)`, `ot_lcd_line`, `ot_lcd_rle`, `ot_lcd_bmp` |
+| Screen | `ot_lcd_clear(OT_BLACK)`, `ot_lcd_pixel`, `ot_lcd_rect(x, y, w, h, OT_RED)`, `ot_lcd_line`, `ot_lcd_text(x, y, s, n, OT_WHITE, OT_FONT_SMALL)`, `ot_lcd_rle`, `ot_lcd_bmp` |
 
 Each function is marked `[tested]` (called on an amp), `[code]` (read from the disassembly) or `[inferred]`. The addresses come from `hooks/runtime/lt25-2.1.4.sym`. The patcher uses a table only if the image has the expected code at every address, so on another firmware build a hook that uses these functions fails to link rather than calling the wrong code.
 
 The screen is a 128x160 RGB565 frame buffer. A drawing stays until the firmware next redraws the screen: a knob, a button, or a host connecting.
+
+`firmware.h` also has a bare-bones UI kit: `ot_ui_panel`, `ot_ui_label`, `ot_ui_button` and `ot_ui_meter`, plus `ot_ui_keepalive`. Call the last one from a tick hook with a draw function and it redraws whenever the firmware has repainted, so hook UI survives knob turns and button presses.
+
+On its own that still shows the stock UI until `draw` returns, because the firmware paints the buffer that is on screen. `ot_lcd_take()` points the display at a 40 KB buffer of the hook's own (from the firmware heap). The firmware keeps repainting its buffer unseen, and `ot_ui_keepalive` copies the result to the screen with `ot_lcd_present()` once the hook has drawn over it. `ot_lcd_release()` shows the firmware's buffer again. Tested on hardware with `hooks/opentone.c`: turning the dial no longer shows the stock UI.
+
+```c
+static void draw(ot_manager *mgr) { ot_ui_panel(4, 4, 120, 40, OT_BLACK, OT_WHITE); /* ... */ }
+OT_TICK(mgr) { ot_lcd_take(); ot_ui_keepalive(mgr, draw); }
+```
 
 ## Assets in the data flash
 
@@ -63,7 +71,7 @@ The amp's external data flash has about 1.1 MB free (slots 120-399), far more th
 ```
 python hooks/tools/bmp2rle.py assets/hello-red.bmp assets/hello-red.rle
 opentone set asset 120 assets/hello-red.rle -d mustang-lt25
-opentone patch lt25-2.1.4.bin out.bin --hook 12=hooks/debug.c --hook tick=hooks/boot-asset.c
+opentone patch lt25-2.1.4.bin out.bin --hook 12=hooks/debug.c --hook tick=hooks/opentone.c
 ```
 
 ## Rules

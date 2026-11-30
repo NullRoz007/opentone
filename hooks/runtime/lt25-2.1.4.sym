@@ -28,5 +28,7 @@ fw_lcd_fill                  0x0810ef6c  0022064b60f30f02  fill the whole frame 
 fw_lcd_set_pixel             0x0810ef8c  00ebc111014b23f8  fb[y*128 + x] = colour (no bounds check)
 fw_lcd_line                  0x0810ef9c  2de9f04fa2eb000e  Bresenham line (x0, y0, x1, y1, colour on the stack; no bounds check)
 fw_lcd_fill_rect             0x0810f16c  f0b5bdf81470abb1  fill w x h at (x, y), colour on the stack (no bounds check)
+fw_lcd_text_width            0x0810f394  a1b10b4b30b4441e  text width: sum of glyph advances (string, length, font size) -> pixels
+fw_lcd_text                  0x0810f1a8  2de9f04f89b00490  text: (x, y, string, length, colour + font size on the stack), proportional advances
 fw_malloc                    0x08173e44  024b0146186800f0  malloc(size): newlib, returns NULL when out of memory
 fw_free                      0x08173e54  024b01461868fff7  free(p): newlib (operator delete branches here)

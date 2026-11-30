@@ -188,9 +188,17 @@ Drawing functions (none check bounds):
 | `0x810f16c` | `fill_rect(x, y, w, h, colour)`: colour on the stack |
 | `0x810f0d4` | Dashed horizontal line `(x, row_offset, length, colour)`. The second argument is `y * 128`, not `y`. It alternates the colour with its inverse every 5 pixels |
 | `0x810f11c` | Dashed vertical line `(x, y, length, colour)` |
-| `0x810f1a8`, `0x810f2a8` | Text: `(x, y, string, length)`, then the colour and a size on the stack. The size picks one of two fonts (`0x81be944` / `0x81bc714`). Not mapped further yet |
+| `0x810f1a8`, `0x810f2a8` | Text: `(x, y, string, length)`, then the colour and a size on the stack. `x` is the pen and `y` the baseline. The size picks one of two fonts: 0-1 is the small font (10 px caps), 2+ the large one (31 px caps). The first call advances by each glyph's advance; the second advances a fixed 14 px per glyph. Glyphs are printable ASCII only, indexed `c-0x20` with no range check. Glyph records are 8 bytes (u16 bitmap byte offset, u8 width, u8 height, u8 advance, s8 x bearing, s8 y bearing, pad): small at `0x81beca4` over bitmaps at `0x81be944`, large at `0x81be64c` over bitmaps at `0x81bc714` |
+| `0x810f394` | Text width `(string, length, size)`: sum of the glyph advances, in pixels |
 
-`hooks/firmware.h` wraps fill, pixel, rectangle and line as `ot_lcd_*` with clipping.
+`hooks/firmware.h` wraps fill, pixel, rectangle, line and text as `ot_lcd_*` with clipping.
+
+Who draws, and when:
+- The frame-buffer address is held only in the literal pools of these drawing functions (`0x810ef3c`–`0x810f390`). About 45 page-draw functions call `fill`.
+- Control events go through `0x80f5650(controller, event, ...)`. It handles some events itself, depending on the current page (it compares the page name with `"TONESPLASH"` and `"TUNER"`), and passes the rest to `0x812acc4(controller + 4, ...)`, which calls the page's callbacks (a `std::map` of `std::function`).
+- `0x812a2d8(controller + 4)` calls the current page's update every millisecond: `page->vtable[0x18](page)`.
+- Display start (`0x810ef40`) sets the layer address with `HAL_LTDC_SetAddress` (`0x802b774`, layer 0, `0x240000e0`). It is called at boot (`0x80fa1e8`) and on entering factory test mode (`0x80fa948` → `0x810accc`), and nowhere else. A hook can therefore point `L1CFBAR` at its own buffer, reloaded with `SRCR.VBR`, to hide firmware repaints (`ot_lcd_take` in `hooks/firmware.h`). **Tested** through the debug hook: writing `L1CFBAR` (`0x500010ac`) and then `SRCR` = 2 (`0x50001024`) took effect, and `SRCR` read back as 0 once the reload was done. A 40 KB `malloc` returned `0x24046680` (AXI SRAM, readable by the LTDC). From a tick hook (`hooks/opentone.c`), firmware repaints no longer show when the dial is turned.
+- No data-cache enable (and no cache clean or invalidate) was found in the image.
 
 ## Main loop
 

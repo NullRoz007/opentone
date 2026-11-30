@@ -1,5 +1,6 @@
 
 using System.Globalization;
+using System.Runtime;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -37,6 +38,13 @@ public partial class AudioCapture : IDisposable
         Interlocked.Read(ref callbackState.PlaybackCallbackCount);
     public int BufferedSamples => audioBuffer.AvailableSamples;
     public int PeakAmplitude => audioBuffer.PeakAmplitude();
+
+    /// <summary>Latency added by the buffer between the devices (the target fill level), in milliseconds.</summary>
+    public double BufferLatencyMs => audioBuffer.TargetFrames * 1000.0 / SampleRate;
+    public long Underruns => audioBuffer.Underruns;
+    public long DroppedFrames => audioBuffer.DroppedFrames;
+    public long Steps => audioBuffer.Steps;
+    public double DriftPpm => audioBuffer.DriftPpm;
 
     
     private sealed class AudioCallbackState
@@ -201,6 +209,15 @@ public partial class AudioCapture : IDisposable
 
         InitCaptureDevice();
         InitPlaybackDevice();
+
+        unsafe
+        {
+            // With fixed-size callbacks off, capture arrives a whole device buffer at a time (seen on the
+            // LT25: 3 x 128 frames per callback).
+            audioBuffer.Configure(
+                (int)(captureDevice->Capture.InternalPeriodSizeInFrames * Math.Max(1u, captureDevice->Capture.InternalPeriods)),
+                (int)playbackDevice->Playback.InternalPeriodSizeInFrames);
+        }
     }
 
     private static readonly unsafe delegate* unmanaged[Cdecl]<MaDevice*, void*, void*, uint, void>
@@ -224,10 +241,7 @@ public partial class AudioCapture : IDisposable
 
         Interlocked.Increment(ref state.CaptureCallbackCount);
 
-        short* samples = (short*)input;
-        uint sampleCount = frameCount * device->Capture.Channels;
-
-        state.Buffer.Write(samples, (int)sampleCount);
+        state.Buffer.Write((short*)input, (int)frameCount);
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
@@ -245,26 +259,58 @@ public partial class AudioCapture : IDisposable
 
         Interlocked.Increment(ref state.PlaybackCallbackCount);
 
-        short* samples = (short*)output;
-        uint sampleCount = frameCount * device->Playback.Channels;
-
-        state.Buffer.Read(samples, (int)sampleCount);
+        state.Buffer.Read((short*)output, (int)frameCount);
     }
+
+    // Requested period for both devices: 128 frames is 2.7 ms at 48 kHz. The backend may round it.
+    private const uint PeriodSizeInFrames = 128;
+
+    // Settings shared by both devices, tuned for latency. Exclusive mode bypasses the Windows mixer (and its
+    // extra buffering); if a device refuses it (in use, or format unsupported) it falls back to shared.
+    private unsafe MaDeviceConfig LowLatencyConfig(MaDeviceType type, MaShareMode shareMode)
+    {
+        var config = MiniAudio.DeviceConfigInit(type);
+        config.SampleRate = SampleRate;
+        config.PeriodSizeInFrames = PeriodSizeInFrames;
+        config.PerformanceProfile = MaPerformanceProfile.LowLatency;
+        // Callbacks get whatever the backend delivers instead of being re-chunked to the period size, which
+        // would add up to a period of latency. AudioBuffer accepts any callback size.
+        config.NoFixedSizedCallback = 1;
+        // Runs the device threads in the "Pro Audio" MMCSS class, so they are scheduled ahead of other work.
+        config.Wasapi.Usage = MaWasapiUsage.ProAudio;
+        config.PUserData = (void*)GCHandle.ToIntPtr(audioBufferHandle);
+
+        if (type == MaDeviceType.Capture)
+        {
+            config.Capture.Format = MaFormat.S16;
+            config.Capture.Channels = AudioBuffer.Channels;
+            config.Capture.ShareMode = shareMode;
+            config.DataCallback = CaptureCallback;
+        }
+        else
+        {
+            config.Playback.Format = MaFormat.S16;
+            config.Playback.Channels = AudioBuffer.Channels;
+            config.Playback.ShareMode = shareMode;
+            config.DataCallback = PlaybackCallback;
+        }
+        return config;
+    }
+
+    private const uint SampleRate = 48000;
 
     private unsafe void InitCaptureDevice()
     {
-        var deviceConfig = MiniAudio.DeviceConfigInit(MaDeviceType.Capture);
-
         fixed (MaDeviceInfo* deviceInfo = &captureDeviceInfo)
         {
-            deviceConfig.Capture.PDeviceID = &deviceInfo->Id;
-            deviceConfig.Capture.Format = MaFormat.S16;
-            deviceConfig.Capture.Channels = 2;
-            deviceConfig.SampleRate = 48000;
-            deviceConfig.PUserData = (void*)GCHandle.ToIntPtr(audioBufferHandle);
-            deviceConfig.DataCallback = CaptureCallback;
+            foreach (var shareMode in (ReadOnlySpan<MaShareMode>)[MaShareMode.Exclusive, MaShareMode.Shared])
+            {
+                var deviceConfig = LowLatencyConfig(MaDeviceType.Capture, shareMode);
+                deviceConfig.Capture.PDeviceID = &deviceInfo->Id;
 
-            maResult = MiniAudio.DeviceInit(context, in deviceConfig, captureDevice);
+                maResult = MiniAudio.DeviceInit(context, in deviceConfig, captureDevice);
+                if (maResult == MaResult.Success) break;
+            }
         }
 
         if (maResult != MaResult.Success)
@@ -276,18 +322,16 @@ public partial class AudioCapture : IDisposable
 
     private unsafe void InitPlaybackDevice()
     {
-        var deviceConfig = MiniAudio.DeviceConfigInit(MaDeviceType.Playback);
-
         fixed (MaDeviceInfo* deviceInfo = &playbackDeviceInfo)
         {
-            deviceConfig.Playback.PDeviceID = &deviceInfo->Id;
-            deviceConfig.Playback.Format = MaFormat.S16;
-            deviceConfig.Playback.Channels = 2;
-            deviceConfig.SampleRate = 48000;
-            deviceConfig.PUserData = (void*)GCHandle.ToIntPtr(audioBufferHandle);
-            deviceConfig.DataCallback = PlaybackCallback;
+            foreach (var shareMode in (ReadOnlySpan<MaShareMode>)[MaShareMode.Exclusive, MaShareMode.Shared])
+            {
+                var deviceConfig = LowLatencyConfig(MaDeviceType.Playback, shareMode);
+                deviceConfig.Playback.PDeviceID = &deviceInfo->Id;
 
-            maResult = MiniAudio.DeviceInit(context, in deviceConfig, playbackDevice);
+                maResult = MiniAudio.DeviceInit(context, in deviceConfig, playbackDevice);
+                if (maResult == MaResult.Success) break;
+            }
         }
 
         if (maResult != MaResult.Success)
@@ -295,6 +339,18 @@ public partial class AudioCapture : IDisposable
                 $"Playback device initialization failed: {maResult}");
 
         playbackInitialized = true;
+    }
+
+    /// <summary>
+    /// What the backend actually set up for each device (share mode, period size and count), for display.
+    /// </summary>
+    public unsafe string DeviceSummary()
+    {
+        if (!captureInitialized || !playbackInitialized) return "";
+        static string One(MaShareMode mode, uint period, uint periods) =>
+            $"{mode}, {periods} x {period} frames ({period * 1000.0 / SampleRate:0.0} ms)";
+        return $"capture {One(captureDevice->Capture.ShareMode, captureDevice->Capture.InternalPeriodSizeInFrames, captureDevice->Capture.InternalPeriods)}; " +
+               $"playback {One(playbackDevice->Playback.ShareMode, playbackDevice->Playback.InternalPeriodSizeInFrames, playbackDevice->Playback.InternalPeriods)}";
     }
 
     public unsafe (
@@ -353,6 +409,11 @@ public partial class AudioCapture : IDisposable
             }
         }
 
+        // The device callbacks are managed code, so a blocking (full) garbage collection would stall them
+        // and cause a dropout. Prefer background collections while audio runs.
+        var gcMode = GCSettings.LatencyMode;
+        GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
+
         try
         {
             while (!cancellationToken.IsCancellationRequested)
@@ -373,6 +434,7 @@ public partial class AudioCapture : IDisposable
         finally
         {
             StopCapture();
+            GCSettings.LatencyMode = gcMode;
         }
     }
 

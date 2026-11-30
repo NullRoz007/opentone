@@ -13,7 +13,7 @@
  * session is active, and may send any number of replies (usually one). Boot and tick hooks run in the main
  * loop whether or not a host is connected. "Boot" is when the main loop starts: the startup splash and the
  * first main screen are drawn after that, so a hook that draws at boot is drawn over. To draw after
- * startup, use a tick hook that waits (hooks/boot-image.c).
+ * startup, use a tick hook (hooks/opentone.c).
  *
  * Rules:
  *  - Globals are fine: hook .data and .bss live in 28 KB of otherwise unused DTCM, set up at every boot
